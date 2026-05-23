@@ -1,0 +1,704 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="lid-awake"
+USER_HOME="${HOME:-/var/root}"
+STATE_DIR="${USER_HOME}/Library/Application Support/lid-awake"
+STATE_FILE="${STATE_DIR}/session"
+LABEL="dev.fsociety.lid-awake.session"
+PLIST_DIR="${USER_HOME}/Library/LaunchAgents"
+PLIST_FILE="${PLIST_DIR}/${LABEL}.plist"
+LOG_DIR="${USER_HOME}/Library/Logs/lid-awake"
+DAEMON_LABEL="dev.fsociety.lid-awake.closed-lid"
+DAEMON_PLIST="/Library/LaunchDaemons/${DAEMON_LABEL}.plist"
+ROOT_STATE_DIR="/Library/Application Support/lid-awake"
+ROOT_STATE_FILE="${ROOT_STATE_DIR}/closed-lid.state"
+ROOT_LOG_DIR="/Library/Logs/lid-awake"
+CAFFEINATE="/usr/bin/caffeinate"
+PMSET="/usr/bin/pmset"
+OSASCRIPT="/usr/bin/osascript"
+OPEN="/usr/bin/open"
+LOCK_CMD="/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  lid-awake <duration> [--lock] [--display-off] [--background]
+  lid-awake for <duration> [--lock] [--display-off] [--background]
+  lid-awake until <HH:MM> [--lock] [--display-off] [--background]
+  lid-awake closed-lid <duration> [--no-lock] [--display-off]
+  lid-awake closed-lid until <HH:MM> [--no-lock] [--display-off]
+  lid-awake status
+  lid-awake stop
+
+Examples:
+  lid-awake 45m --lock --background
+  lid-awake 1h30m --lock --display-off --background
+  lid-awake until 18:30 --lock --background
+  lid-awake closed-lid 45m
+  lid-awake closed-lid until 18:30
+
+Durations support s, m, h, d and can be combined: 30m, 1h30m, 2h.
+EOF
+}
+
+die() {
+  printf '%s: %s\n' "$APP_NAME" "$*" >&2
+  exit 1
+}
+
+warn() {
+  printf '%s: warning: %s\n' "$APP_NAME" "$*" >&2
+}
+
+script_path() {
+  local source="${BASH_SOURCE[0]}"
+  local dir
+
+  while [[ -L "$source" ]]; do
+    dir="$(cd -P "$(dirname "$source")" && pwd)"
+    source="$(readlink "$source")"
+    [[ "$source" == /* ]] || source="${dir}/${source}"
+  done
+
+  dir="$(cd -P "$(dirname "$source")" && pwd)"
+  printf '%s/%s' "$dir" "$(basename "$source")"
+}
+
+require_root() {
+  [[ "$(id -u)" == "0" ]] || die "this command must run as root"
+}
+
+parse_duration() {
+  local input="$1"
+  local rest="$input"
+  local total=0
+  local value unit mult
+
+  if [[ "$rest" =~ ^[0-9]+$ ]]; then
+    echo "$rest"
+    return 0
+  fi
+
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" =~ ^([0-9]+)([smhd])(.*)$ ]]; then
+      value="${BASH_REMATCH[1]}"
+      unit="${BASH_REMATCH[2]}"
+      rest="${BASH_REMATCH[3]}"
+      case "$unit" in
+        s) mult=1 ;;
+        m) mult=60 ;;
+        h) mult=3600 ;;
+        d) mult=86400 ;;
+        *) return 1 ;;
+      esac
+      total=$((total + value * mult))
+    else
+      return 1
+    fi
+  done
+
+  [[ "$total" -gt 0 ]] || return 1
+  echo "$total"
+}
+
+parse_until() {
+  local input="$1"
+  local hour minute normalized today target_epoch now
+
+  if [[ ! "$input" =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
+    die "expected time in HH:MM format"
+  fi
+
+  hour="${BASH_REMATCH[1]}"
+  minute="${BASH_REMATCH[2]}"
+
+  if [[ "$hour" -gt 23 || "$minute" -gt 59 ]]; then
+    die "invalid time: $input"
+  fi
+
+  normalized="$(printf '%02d:%02d:00' "$hour" "$minute")"
+  today="$(date '+%Y-%m-%d')"
+  target_epoch="$(date -j -f '%Y-%m-%d %H:%M:%S' "${today} ${normalized}" '+%s' 2>/dev/null)" \
+    || die "could not parse time: $input"
+  now="$(date '+%s')"
+
+  if [[ "$target_epoch" -le "$now" ]]; then
+    target_epoch=$((target_epoch + 86400))
+  fi
+
+  echo $((target_epoch - now))
+}
+
+format_duration() {
+  local seconds="$1"
+  local days hours minutes
+
+  days=$((seconds / 86400))
+  seconds=$((seconds % 86400))
+  hours=$((seconds / 3600))
+  seconds=$((seconds % 3600))
+  minutes=$((seconds / 60))
+  seconds=$((seconds % 60))
+
+  if [[ "$days" -gt 0 ]]; then
+    printf '%dd %02dh %02dm %02ds' "$days" "$hours" "$minutes" "$seconds"
+  elif [[ "$hours" -gt 0 ]]; then
+    printf '%dh %02dm %02ds' "$hours" "$minutes" "$seconds"
+  elif [[ "$minutes" -gt 0 ]]; then
+    printf '%dm %02ds' "$minutes" "$seconds"
+  else
+    printf '%ds' "$seconds"
+  fi
+}
+
+state_value() {
+  local key="$1"
+  [[ -f "$STATE_FILE" ]] || return 1
+  awk -F= -v key="$key" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$STATE_FILE"
+}
+
+file_state_value() {
+  local key="$1"
+  local file="$2"
+  [[ -f "$file" ]] || return 1
+  awk -F= -v key="$key" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$file"
+}
+
+is_running() {
+  local pid="$1"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+clear_stale_state() {
+  local pid mode end now
+  pid="$(state_value pid 2>/dev/null || true)"
+  mode="$(state_value mode 2>/dev/null || true)"
+  mode="${mode:-process}"
+
+  if [[ "$mode" == "launchd" ]]; then
+    end="$(state_value end_epoch 2>/dev/null || echo 0)"
+    now="$(date '+%s')"
+    if [[ "$now" -ge "$end" ]]; then
+      stop_launch_agent >/dev/null 2>&1 || true
+      rm -f "$STATE_FILE"
+    fi
+  elif [[ "$mode" == "closed-lid" ]]; then
+    end="$(state_value end_epoch 2>/dev/null || echo 0)"
+    now="$(date '+%s')"
+    if [[ "$now" -ge "$end" ]]; then
+      rm -f "$STATE_FILE"
+    fi
+  elif [[ -n "$pid" ]] && ! is_running "$pid"; then
+    rm -f "$STATE_FILE"
+  fi
+}
+
+write_state() {
+  local pid="$1"
+  local seconds="$2"
+  local mode="${3:-process}"
+  local end_epoch
+
+  mkdir -p "$STATE_DIR"
+  end_epoch=$(($(date '+%s') + seconds))
+
+  {
+    printf 'pid=%s\n' "$pid"
+    printf 'mode=%s\n' "$mode"
+    printf 'started_epoch=%s\n' "$(date '+%s')"
+    printf 'end_epoch=%s\n' "$end_epoch"
+  } > "$STATE_FILE"
+}
+
+launch_domain() {
+  printf 'gui/%s' "$(id -u)"
+}
+
+launch_target() {
+  printf '%s/%s' "$(launch_domain)" "$LABEL"
+}
+
+launchd_pid() {
+  launchctl print "$(launch_target)" 2>/dev/null | awk -F'= ' '/pid =/ { print $2; exit }'
+}
+
+write_launch_agent() {
+  local seconds="$1"
+
+  mkdir -p "$PLIST_DIR" "$LOG_DIR"
+  {
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+    printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    printf '%s\n' '<plist version="1.0">'
+    printf '%s\n' '<dict>'
+    printf '%s\n' '  <key>Label</key>'
+    printf '  <string>%s</string>\n' "$LABEL"
+    printf '%s\n' '  <key>ProgramArguments</key>'
+    printf '%s\n' '  <array>'
+    printf '    <string>%s</string>\n' "$CAFFEINATE"
+    printf '%s\n' '    <string>-i</string>'
+    printf '%s\n' '    <string>-m</string>'
+    printf '%s\n' '    <string>-s</string>'
+    printf '%s\n' '    <string>-t</string>'
+    printf '    <string>%s</string>\n' "$seconds"
+    printf '%s\n' '  </array>'
+    printf '%s\n' '  <key>RunAtLoad</key>'
+    printf '%s\n' '  <true/>'
+    printf '%s\n' '  <key>StandardOutPath</key>'
+    printf '  <string>%s/out.log</string>\n' "$LOG_DIR"
+    printf '%s\n' '  <key>StandardErrorPath</key>'
+    printf '  <string>%s/err.log</string>\n' "$LOG_DIR"
+    printf '%s\n' '</dict>'
+    printf '%s\n' '</plist>'
+  } > "$PLIST_FILE"
+}
+
+start_launch_agent() {
+  local seconds="$1"
+  local pid
+
+  write_launch_agent "$seconds"
+  launchctl bootout "$(launch_target)" >/dev/null 2>&1 || true
+  launchctl bootstrap "$(launch_domain)" "$PLIST_FILE" \
+    || die "could not start LaunchAgent"
+
+  sleep 0.2
+  pid="$(launchd_pid || true)"
+  printf '%s' "${pid:-launchd}"
+}
+
+stop_launch_agent() {
+  launchctl bootout "$(launch_target)" >/dev/null 2>&1 \
+    || launchctl bootout "$(launch_domain)" "$PLIST_FILE" >/dev/null 2>&1 \
+    || true
+  rm -f "$PLIST_FILE"
+}
+
+closed_lid_target() {
+  printf 'system/%s' "$DAEMON_LABEL"
+}
+
+closed_lid_daemon_pid() {
+  launchctl print "$(closed_lid_target)" 2>/dev/null | awk -F'= ' '/pid =/ { print $2; exit }'
+}
+
+write_closed_lid_daemon() {
+  local seconds="$1"
+  local self tmp
+
+  self="$(script_path)"
+  tmp="$(mktemp)"
+
+  {
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+    printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    printf '%s\n' '<plist version="1.0">'
+    printf '%s\n' '<dict>'
+    printf '%s\n' '  <key>Label</key>'
+    printf '  <string>%s</string>\n' "$DAEMON_LABEL"
+    printf '%s\n' '  <key>ProgramArguments</key>'
+    printf '%s\n' '  <array>'
+    printf '%s\n' '    <string>/bin/bash</string>'
+    printf '    <string>%s</string>\n' "$self"
+    printf '%s\n' '    <string>__closed_lid_worker</string>'
+    printf '    <string>%s</string>\n' "$seconds"
+    printf '    <string>%s</string>\n' "$(id -u)"
+    printf '    <string>%s</string>\n' "$STATE_FILE"
+    printf '%s\n' '  </array>'
+    printf '%s\n' '  <key>RunAtLoad</key>'
+    printf '%s\n' '  <true/>'
+    printf '%s\n' '  <key>StandardOutPath</key>'
+    printf '  <string>%s/closed-lid.out.log</string>\n' "$ROOT_LOG_DIR"
+    printf '%s\n' '  <key>StandardErrorPath</key>'
+    printf '  <string>%s/closed-lid.err.log</string>\n' "$ROOT_LOG_DIR"
+    printf '%s\n' '</dict>'
+    printf '%s\n' '</plist>'
+  } > "$tmp"
+
+  sudo mkdir -p "$ROOT_STATE_DIR" "$ROOT_LOG_DIR" "$(dirname "$DAEMON_PLIST")"
+  sudo cp "$tmp" "$DAEMON_PLIST"
+  sudo chown root:wheel "$DAEMON_PLIST"
+  sudo chmod 644 "$DAEMON_PLIST"
+  rm -f "$tmp"
+}
+
+start_closed_lid_daemon() {
+  local seconds="$1"
+  local pid
+  local attempt
+
+  write_closed_lid_daemon "$seconds"
+  sudo launchctl bootout "$(closed_lid_target)" >/dev/null 2>&1 || true
+  sudo rm -f "$ROOT_STATE_FILE"
+  sudo /bin/sh -c ": > '${ROOT_LOG_DIR}/closed-lid.out.log'; : > '${ROOT_LOG_DIR}/closed-lid.err.log'"
+  sudo launchctl bootstrap system "$DAEMON_PLIST" \
+    || die "could not start closed-lid LaunchDaemon"
+
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    [[ -f "$ROOT_STATE_FILE" ]] && break
+    sleep 0.2
+  done
+
+  if [[ ! -f "$ROOT_STATE_FILE" ]]; then
+    sudo launchctl bootout "$(closed_lid_target)" >/dev/null 2>&1 || true
+    sudo rm -f "$DAEMON_PLIST"
+    die "closed-lid daemon started but did not initialize; check ${ROOT_LOG_DIR}/closed-lid.err.log"
+  fi
+
+  pid="$(closed_lid_daemon_pid || true)"
+  printf '%s' "${pid:-launchd}"
+}
+
+stop_closed_lid_daemon() {
+  local self
+
+  self="$(script_path)"
+  sudo launchctl bootout "$(closed_lid_target)" >/dev/null 2>&1 || true
+  sudo /bin/bash "$self" __closed_lid_cleanup
+}
+
+closed_lid_cleanup() {
+  local original_disablesleep user_state_file caffeinate_pid
+
+  require_root
+
+  if [[ -f "$ROOT_STATE_FILE" ]]; then
+    original_disablesleep="$(file_state_value original_disablesleep "$ROOT_STATE_FILE" 2>/dev/null || echo 0)"
+    user_state_file="$(file_state_value user_state_file "$ROOT_STATE_FILE" 2>/dev/null || true)"
+    caffeinate_pid="$(file_state_value caffeinate_pid "$ROOT_STATE_FILE" 2>/dev/null || true)"
+
+    if [[ -n "$caffeinate_pid" ]]; then
+      kill "$caffeinate_pid" 2>/dev/null || true
+    fi
+
+    "$PMSET" -a disablesleep "$original_disablesleep" >/dev/null 2>&1 || true
+    rm -f "$ROOT_STATE_FILE"
+
+    if [[ -n "$user_state_file" ]]; then
+      rm -f "$user_state_file"
+    fi
+  fi
+
+  rm -f "$DAEMON_PLIST"
+}
+
+closed_lid_worker() {
+  local seconds="$1"
+  local user_uid="$2"
+  local user_state_file="$3"
+  local original_disablesleep
+  local start_epoch end_epoch caffeinate_pid restored=0
+
+  require_root
+
+  original_disablesleep="$("$PMSET" -g 2>/dev/null | awk '$1 == "disablesleep" { print $2; exit }')"
+  original_disablesleep="${original_disablesleep:-0}"
+  start_epoch="$(date '+%s')"
+  end_epoch=$((start_epoch + seconds))
+
+  mkdir -p "$ROOT_STATE_DIR" "$ROOT_LOG_DIR"
+
+  restore() {
+    if [[ "$restored" == "1" ]]; then
+      return 0
+    fi
+    restored=1
+    trap - EXIT INT TERM
+    if [[ -n "${caffeinate_pid:-}" ]]; then
+      kill "$caffeinate_pid" 2>/dev/null || true
+    fi
+    "$PMSET" -a disablesleep "$original_disablesleep" >/dev/null 2>&1 || true
+    rm -f "$ROOT_STATE_FILE" "$user_state_file" "$DAEMON_PLIST"
+  }
+
+  trap restore EXIT INT TERM
+
+  "$PMSET" -a disablesleep 1
+  "$CAFFEINATE" -i -m -s -t "$seconds" &
+  caffeinate_pid="$!"
+
+  {
+    printf 'worker_pid=%s\n' "$$"
+    printf 'caffeinate_pid=%s\n' "$caffeinate_pid"
+    printf 'user_uid=%s\n' "$user_uid"
+    printf 'user_state_file=%s\n' "$user_state_file"
+    printf 'original_disablesleep=%s\n' "$original_disablesleep"
+    printf 'started_epoch=%s\n' "$start_epoch"
+    printf 'end_epoch=%s\n' "$end_epoch"
+  } > "$ROOT_STATE_FILE"
+  chmod 644 "$ROOT_STATE_FILE"
+
+  wait "$caffeinate_pid" || true
+  restore
+}
+
+lock_screen() {
+  if [[ -x "$LOCK_CMD" ]]; then
+    "$LOCK_CMD" -suspend
+  elif [[ -x "$OSASCRIPT" ]] && "$OSASCRIPT" -e 'tell application "System Events" to key code 12 using {control down, command down}' >/dev/null 2>&1; then
+    return 0
+  elif [[ -x "$OPEN" ]] && "$OPEN" -a ScreenSaverEngine >/dev/null 2>&1; then
+    warn "started ScreenSaverEngine fallback; lock depends on your password-after-sleep/screensaver setting"
+  else
+    warn "could not lock screen automatically; use Control-Command-Q before closing the lid"
+  fi
+}
+
+display_off() {
+  "$PMSET" displaysleepnow >/dev/null 2>&1 || warn "could not sleep display"
+}
+
+warn_about_lid_sleep() {
+  local power
+  power="$("$PMSET" -g batt 2>/dev/null | head -n 1 || true)"
+  if printf '%s' "$power" | grep -qi 'Battery'; then
+    warn "on battery, macOS may still sleep on full lid close; this MVP prevents idle sleep, not guaranteed lid sleep"
+  fi
+}
+
+status() {
+  local pid mode end now remaining
+
+  clear_stale_state
+  pid="$(state_value pid 2>/dev/null || true)"
+  mode="$(state_value mode 2>/dev/null || true)"
+  mode="${mode:-process}"
+
+  if [[ -z "$pid" ]]; then
+    printf 'No tracked %s session.\n' "$APP_NAME"
+  else
+    if [[ "$mode" == "launchd" ]]; then
+      pid="$(launchd_pid || true)"
+      pid="${pid:-launchd}"
+    elif [[ "$mode" == "closed-lid" ]]; then
+      pid="$(closed_lid_daemon_pid || true)"
+      pid="${pid:-launchd}"
+    fi
+    end="$(state_value end_epoch)"
+    now="$(date '+%s')"
+    remaining=$((end - now))
+    if [[ "$remaining" -lt 0 ]]; then
+      remaining=0
+    fi
+    printf '%s is active: mode %s, pid %s, remaining %s.\n' "$APP_NAME" "$mode" "$pid" "$(format_duration "$remaining")"
+  fi
+
+  printf '\nRelevant power settings:\n'
+  "$PMSET" -g 2>/dev/null | grep -E 'disablesleep| sleep |tcpkeepalive|powernap|womp' || true
+
+  printf '\nRelevant power assertions:\n'
+  "$PMSET" -g assertions 2>/dev/null | grep -E 'PreventUserIdleSystemSleep|PreventSystemSleep|PreventUserIdleDisplaySleep|caffeinate' || true
+}
+
+stop_session() {
+  local pid mode
+
+  clear_stale_state
+  pid="$(state_value pid 2>/dev/null || true)"
+  mode="$(state_value mode 2>/dev/null || true)"
+  mode="${mode:-process}"
+  [[ -n "$pid" ]] || die "no tracked session to stop"
+
+  if [[ "$mode" == "launchd" ]]; then
+    stop_launch_agent
+  elif [[ "$mode" == "closed-lid" ]]; then
+    stop_closed_lid_daemon
+  else
+    kill "$pid" 2>/dev/null || true
+  fi
+  rm -f "$STATE_FILE"
+  printf 'Stopped %s session pid %s.\n' "$APP_NAME" "$pid"
+}
+
+run_closed_lid_session() {
+  local seconds="$1"
+  local should_lock="$2"
+  local should_display_off="$3"
+  local pid
+
+  clear_stale_state
+  if [[ -f "$STATE_FILE" ]]; then
+    die "a tracked session is already active; run 'lid-awake status' or 'lid-awake stop'"
+  fi
+
+  warn "closed-lid mode keeps the Mac awake while shut; use a short timer because heat and battery drain are real"
+  pid="$(start_closed_lid_daemon "$seconds")"
+  write_state "$pid" "$seconds" "closed-lid"
+
+  printf '%s closed-lid mode active for %s (daemon pid %s).\n' "$APP_NAME" "$(format_duration "$seconds")" "$pid"
+  printf 'You can close the lid now. Stop manually with: lid-awake stop\n'
+
+  if [[ "$should_lock" == "1" ]]; then
+    lock_screen
+  fi
+
+  if [[ "$should_display_off" == "1" ]]; then
+    display_off
+  fi
+}
+
+run_session() {
+  local seconds="$1"
+  local should_lock="$2"
+  local should_display_off="$3"
+  local background="$4"
+  local pid
+  local flags=(-i -m -s -t "$seconds")
+
+  clear_stale_state
+  if [[ -f "$STATE_FILE" ]]; then
+    die "a tracked session is already active; run 'lid-awake status' or 'lid-awake stop'"
+  fi
+
+  warn_about_lid_sleep
+
+  if [[ "$background" == "1" ]]; then
+    pid="$(start_launch_agent "$seconds")"
+    write_state "$pid" "$seconds" "launchd"
+  else
+    "$CAFFEINATE" "${flags[@]}" &
+    pid="$!"
+    write_state "$pid" "$seconds" "process"
+  fi
+
+  printf '%s active for %s (pid %s).\n' "$APP_NAME" "$(format_duration "$seconds")" "$pid"
+
+  if [[ "$should_lock" == "1" ]]; then
+    lock_screen
+  fi
+
+  if [[ "$should_display_off" == "1" ]]; then
+    display_off
+  fi
+
+  if [[ "$background" == "1" ]]; then
+    return 0
+  fi
+
+  trap 'kill "$pid" 2>/dev/null || true; rm -f "$STATE_FILE"' INT TERM EXIT
+  wait "$pid"
+  rm -f "$STATE_FILE"
+  trap - INT TERM EXIT
+  printf '%s finished.\n' "$APP_NAME"
+}
+
+main() {
+  local command="${1:-}"
+  local seconds=""
+  local should_lock=0
+  local should_display_off=0
+  local background=0
+
+  case "$command" in
+    __closed_lid_worker)
+      shift
+      closed_lid_worker "$@"
+      exit 0
+      ;;
+    __closed_lid_cleanup)
+      closed_lid_cleanup
+      exit 0
+      ;;
+    ""|help|-h|--help)
+      usage
+      exit 0
+      ;;
+    status)
+      status
+      exit 0
+      ;;
+    stop)
+      stop_session
+      exit 0
+      ;;
+    closed-lid)
+      shift
+      [[ $# -gt 0 ]] || die "missing duration"
+      if [[ "${1:-}" == "until" ]]; then
+        shift
+        [[ $# -gt 0 ]] || die "missing HH:MM"
+        seconds="$(parse_until "$1")"
+        shift
+      elif [[ "${1:-}" == "for" ]]; then
+        shift
+        [[ $# -gt 0 ]] || die "missing duration"
+        seconds="$(parse_duration "$1")" || die "invalid duration: $1"
+        shift
+      else
+        seconds="$(parse_duration "$1")" || die "invalid duration: $1"
+        shift
+      fi
+
+      should_lock=1
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --lock)
+            should_lock=1
+            ;;
+          --no-lock)
+            should_lock=0
+            ;;
+          --display-off)
+            should_display_off=1
+            ;;
+          --background|-b)
+            ;;
+          --help|-h)
+            usage
+            exit 0
+            ;;
+          *)
+            die "unknown option: $1"
+            ;;
+        esac
+        shift
+      done
+
+      run_closed_lid_session "$seconds" "$should_lock" "$should_display_off"
+      exit 0
+      ;;
+    for)
+      shift
+      [[ $# -gt 0 ]] || die "missing duration"
+      seconds="$(parse_duration "$1")" || die "invalid duration: $1"
+      shift
+      ;;
+    until)
+      shift
+      [[ $# -gt 0 ]] || die "missing HH:MM"
+      seconds="$(parse_until "$1")"
+      shift
+      ;;
+    *)
+      seconds="$(parse_duration "$command")" || die "unknown command or invalid duration: $command"
+      shift
+      ;;
+  esac
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --lock)
+        should_lock=1
+        ;;
+      --display-off)
+        should_display_off=1
+        ;;
+      --background|-b)
+        background=1
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown option: $1"
+        ;;
+    esac
+    shift
+  done
+
+  run_session "$seconds" "$should_lock" "$should_display_off" "$background"
+}
+
+main "$@"
